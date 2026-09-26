@@ -124,7 +124,7 @@ python pipeline.py data.xlsx --style narrative --note-col text --model anthropic
 **Quick test with sample data:**
 
 ```bash
-python pipeline.py note_sample.xlsx --style shorthand --note-col note_preprocessed
+python pipeline.py dashboard/note_sample.xlsx --style shorthand --note-col note_preprocessed
 ```
 
 **Arguments:**
@@ -135,8 +135,13 @@ python pipeline.py note_sample.xlsx --style shorthand --note-col note_preprocess
 | `--style` | `shorthand` | `shorthand` or `narrative` |
 | `--note-col` | auto | Column containing note text (`note_preprocessed` for shorthand, `text` for narrative) |
 | `--model` | `google/gemini-3-flash-preview` | OpenRouter model name |
+| `--limit` | all rows | Process only the first N rows (smoke test) |
 
 **Output:** `<input_name>_results.xlsx` — a single file containing all intermediate and final columns.
+
+### Candidate-less notes
+
+If Step 1 finds no ADR candidates for a given note, that note is still passed to the ADR agent, which reads the raw text directly and makes its own judgment. In other words, a note is never labeled "No Side Effect" without a model having actually read it.
 
 ### Option B: Interactive Dashboard
 
@@ -207,6 +212,7 @@ Your input Excel file needs at minimum **one column containing clinical note tex
 |--------|----------|-------------|
 | Note text column | Yes | Raw clinical note text (name is configurable) |
 | ID column | No | Note identifier (auto-generated if absent) |
+| `label` | No | Ground truth (1 = ADR present, 0 = absent, 2 = possible, folded into 0). Present: the pipeline prints an evaluation report for each of the three steps. Absent: evaluation is skipped and results are saved just the same. |
 
 ## Output Columns
 
@@ -225,6 +231,9 @@ The pipeline adds the following columns to the output file:
 | `confounder_validation` | 3 | Evidence-based validation of confounders (JSON) |
 | `validation_side_effect` | 3 | **Final ADR detection** (JSON) |
 | `validation_side_effect_binary` | 3 | **Final binary label** (0/1) |
+| `failed_steps` | — | Agent calls that were lost for that row (empty when all were answered) |
+
+A row with a non-empty `failed_steps` is **missing data, not a negative finding**. An unparseable response and a genuine "no ADR" both come out as an empty result, so scoring the former as 0 would understate recall. When any row is affected, the pipeline prints a second evaluation report with those rows excluded.
 
 ## License
 
