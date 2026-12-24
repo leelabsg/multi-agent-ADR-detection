@@ -159,6 +159,34 @@ section[data-testid="stSidebar"] [data-testid="stRadio"] [data-baseweb="radio"] 
 </style>
 """, unsafe_allow_html=True)
 
+_PLOT_COUNT = [0]   # reset on every rerun of the script
+
+
+def _plot(fig):
+    """Full-width Plotly chart on both older and newer Streamlit versions
+    (`width="stretch"` is not a plotly_chart argument before 1.51 and shows a
+    deprecation notice above every chart there)."""
+    import inspect
+    # Charts are numbered in the order they are drawn: two charts with the same
+    # content (e.g. both empty) would otherwise get the same automatic ID.
+    _PLOT_COUNT[0] += 1
+    key = f"plot_{_PLOT_COUNT[0]}"
+    if "width" in inspect.signature(st.plotly_chart).parameters:
+        st.plotly_chart(fig, width="stretch", key=key)
+    else:
+        st.plotly_chart(fig, use_container_width=True, key=key)
+
+
+def _s(v):
+    """Text of a field from model output. Agents sometimes return null or a
+    list where a string is expected; neither should stop the page."""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return ""
+    if isinstance(v, (list, tuple)):
+        return ", ".join(_s(x) for x in v)
+    return str(v)
+
+
 # ── Data loading ──────────────────────────────────────────────────────────────
 @st.cache_data
 def load_data(filepath, id_col="id_note"):
@@ -175,9 +203,7 @@ def load_data(filepath, id_col="id_note"):
                  "validation_side_effect", "confounder_validation"]:
         if _col not in df.columns:
             df[_col] = "{}"
-    for _col in ["validation_side_effect_binary",
-                 "adr_candidates_side_effect_binary",
-                 "confounder_side_effect_binary"]:
+    for _col in ["validation_side_effect_binary"]:
         if _col not in df.columns:
             df[_col] = 0
 
@@ -223,8 +249,8 @@ def load_data(filepath, id_col="id_note"):
         for m in row["_medications_parsed"].get("medications", []):
             if not isinstance(m, dict):
                 continue
-            abbr = m.get("text", "").strip()
-            name = m.get("medication", "").strip()
+            abbr = _s(m.get("text")).strip()
+            name = _s(m.get("medication")).strip()
             if abbr:
                 abbr_map[abbr.lower()] = name if name else abbr
             if name and name.lower() not in seen_lower:
@@ -235,7 +261,7 @@ def load_data(filepath, id_col="id_note"):
         for item in row["_validation_parsed"].get("results", []):
             if not isinstance(item, dict):
                 continue
-            drug = item.get("drug", "").strip()
+            drug = _s(item.get("drug")).strip()
             if not drug:
                 continue
             drug_lower = drug.lower()
@@ -254,9 +280,114 @@ def load_data(filepath, id_col="id_note"):
     return df
 
 
+def _norm(x):
+    if isinstance(x, list):
+        x = ", ".join(str(i) for i in x)
+    return str(x or "").strip().upper()
+
+def find_confounder(drug, confs, symptom=""):
+    # Prefer the entry with the same drug AND symptom: one note can hold
+    # several candidates for the same drug with different symptoms.
+    same_drug = [r for r in confs
+                 if isinstance(r, dict) and _norm(r.get("drug")) == _norm(drug)]
+    for r in same_drug:
+        if _norm(r.get("symptom")) == _norm(symptom):
+            return r
+    return same_drug[0] if same_drug else None
+
+def in_final(drug, symptom, final_items, n_same_drug_cands=1):
+    """Is this candidate in the final (validation) output?
+    Matches on drug; when the note has several candidates for the same
+    drug, the symptom must overlap too so each card gets its own answer."""
+    same_drug = [f for f in final_items
+                 if isinstance(f, dict) and _norm(f.get("drug")) == _norm(drug)]
+    if not same_drug:
+        return False
+    if n_same_drug_cands <= 1:
+        return True
+    sym = _norm(symptom)
+    for f in same_drug:
+        fsym = _norm(f.get("symptom"))
+        if sym and fsym and (sym in fsym or fsym in sym):
+            return True
+    return False
+
+def candidate_badge(conf_status, cv_verdict, is_final):
+    """Badge reflects what actually happened to the candidate.
+    The final output is the source of truth; confounder status and
+    validation verdict explain the path that led there."""
+    if is_final:
+        if conf_status == "No ADR":
+            # Confounder agent rejected it, validation overturned the rejection.
+            return "🟢 Restored by Validation"
+        return "🔴 Confirmed ADR"
+    if conf_status == "No ADR":
+        return "🟡 Removed by Confounder"
+    if conf_status == "Yes ADR" and cv_verdict == "Incorrect":
+        return "🟠 Reversed by Validation"
+    if conf_status == "Yes ADR":
+        return "⚪ Not in Final Output"
+    return "⚪ Unclear"
+
+def find_cv_question(drug, cv_qs):
+    for vq in cv_qs:
+        if not isinstance(vq, dict):
+            continue
+        cand = vq.get("adr_candidate", "")
+        if _s(drug).strip().upper() in _s(cand).upper():
+            return vq
+    return None
+
+
+def note_cases(row):
+    """(set of candidate badges and note-level codes that apply to the note,
+    number of candidates that are not in the final output)."""
+    adrs  = row["_adr_parsed"].get("adr_candidates", [])
+    confs = row["_confounder_parsed"].get("results", [])
+    cv_qs = row["_confounder_val_parsed"].get("validation_questions", [])
+    final_items = row["_validation_parsed"].get("results", [])
+    adrs = [a for a in adrs if isinstance(a, dict)] if isinstance(adrs, list) else []
+    confs = confs if isinstance(confs, list) else []
+    cv_qs = cv_qs if isinstance(cv_qs, list) else []
+    final_items = final_items if isinstance(final_items, list) else []
+    positive = row["validation_side_effect_binary"] == 1
+
+    out, n_dropped = set(), 0
+    for adr in adrs:
+        drug, symptom = adr.get("drug", "-"), adr.get("symptom", "-")
+        conf = find_confounder(drug, confs, symptom)
+        cv_q = find_cv_question(drug, cv_qs)
+        n_same = sum(1 for x in adrs if _norm(x.get("drug")) == _norm(drug))
+        is_final = in_final(drug, symptom, final_items, n_same)
+        n_dropped += not is_final
+        out.add(candidate_badge(
+            conf.get("status", "?") if conf else None,
+            cv_q.get("validation_verdict", "?") if cv_q else None,
+            is_final,
+        ))
+    cand_drugs = {_norm(a.get("drug")) for a in adrs}
+    if any(isinstance(f, dict) and _norm(f.get("drug")) not in cand_drugs for f in final_items):
+        out.add("final_only")
+    if adrs and not positive:
+        out.add("neg_with_cands")
+    if positive and not adrs:
+        out.add("pos_no_cands")
+    return out, n_dropped
+
+
 DEFAULT_FILE = None  # No default — user uploads via Data Upload page
 if "data_file" not in st.session_state:
     st.session_state["data_file"] = DEFAULT_FILE
+    # A link such as  http://localhost:8501/?file=demo_results_100.xlsx  opens a
+    # result file directly. Only a file name is accepted, and only from this
+    # folder or its output/ folder, so a link cannot reach other paths.
+    _qfile = os.path.basename(str(st.query_params.get("file", "")))
+    if _qfile.lower().endswith((".xlsx", ".csv")):
+        _here = os.path.dirname(os.path.abspath(__file__))
+        for _rel in (_qfile, os.path.join("output", _qfile)):
+            if os.path.isfile(os.path.join(_here, _rel)):
+                st.session_state["data_file"] = _rel
+                break
 if "id_col" not in st.session_state:
     st.session_state["id_col"] = "id_note"
 if "_data_version" not in st.session_state:
@@ -275,9 +406,7 @@ def _empty_dataframe():
     for _col in ["medications", "ADR_candidates", "confounders",
                  "validation_side_effect", "confounder_validation"]:
         df[_col] = pd.Series(dtype="object")
-    for _col in ["validation_side_effect_binary",
-                 "adr_candidates_side_effect_binary",
-                 "confounder_side_effect_binary"]:
+    for _col in ["validation_side_effect_binary"]:
         df[_col] = pd.Series(dtype="int64")
     for _col in ["_medications_parsed", "_adr_parsed", "_confounder_parsed",
                  "_validation_parsed", "_confounder_val_parsed"]:
@@ -406,7 +535,11 @@ def _run_pipeline(tmp_rel, log_path, search_dir, proc_env, style="shorthand"):
                 _pipe_proc = subprocess.Popen(
                     [sys.executable, "-u", _pipeline_script, _input_from_root,
                      "--style", style,
-                     "--note-col", "note_preprocessed"],
+                     "--note-col", "note_preprocessed",
+                     # Deployment: the ADR agent runs once, on the validated
+                     # evidence. Its Step 1 / Step 2 runs only report per-step
+                     # performance and no page here reads them.
+                     "--final-only"],
                     cwd=_project_root,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -648,7 +781,7 @@ if page == "Data Upload":
                 else:
                     _proj_dir = os.path.dirname(os.path.abspath(__file__))
                     st.warning(f"⚠️ `OPENROUTER_API_KEY` not found.  \n"
-                               f"Create a **`.env`** file in `{_proj_dir}` and add:  \n"
+                               "Create a **`.env`** file in the `dashboard/` folder and add:  \n"
                                "`OPENROUTER_API_KEY=your_key_here`")
             else:
                 _effective_key = st.text_input(
@@ -939,9 +1072,6 @@ ADR determination with full, traceable reasoning.
     n_adr         = int(df["validation_side_effect_binary"].sum())
     n_meds_rows   = int((df["n_meds"] > 0).sum())
     n_adr_cand    = int((df["n_adrs"] > 0).sum())
-    n_conf_cancel = int(
-        ((df["adr_candidates_side_effect_binary"] == 1) & (df["confounder_side_effect_binary"] == 0)).sum()
-    )
 
     # KPI cards
     c1, c2, c3, c4 = st.columns(4)
@@ -969,7 +1099,7 @@ ADR determination with full, traceable reasoning.
         )
         fig.update_traces(textinfo="percent+value")
         fig.update_layout(showlegend=True, margin=dict(t=10, b=10, l=10, r=10))
-        st.plotly_chart(fig, width='stretch')
+        _plot(fig)
 
     with col2:
         st.subheader("Top 10 Confirmed ADR Drugs")
@@ -982,14 +1112,14 @@ ADR determination with full, traceable reasoning.
                 for m in row["_medications_parsed"].get("medications", []):
                     if not isinstance(m, dict):
                         continue
-                    abbr = m.get("text", "").strip()
-                    name = m.get("medication", "").strip()
+                    abbr = _s(m.get("text")).strip()
+                    name = _s(m.get("medication")).strip()
                     if abbr:
                         abbr_map[abbr.lower()] = name if name else abbr
                 for item in row["_validation_parsed"].get("results", []):
                     if not isinstance(item, dict):
                         continue
-                    drug = item.get("drug", "").strip()
+                    drug = _s(item.get("drug")).strip()
                     norm = abbr_map.get(drug.lower(), drug) if drug else drug
                     if norm: cnts[norm] += 1
             return cnts
@@ -1003,7 +1133,7 @@ ADR determination with full, traceable reasoning.
                         color="Count", color_continuous_scale="Blues")
         fig_td.update_layout(yaxis=dict(autorange="reversed"),
                              margin=dict(t=10, b=10, l=10, r=10), coloraxis_showscale=False)
-        st.plotly_chart(fig_td, width='stretch')
+        _plot(fig_td)
 
     # ── Top 10 Confirmed Drug → Symptom Pairs ─────────────────────────────────
     st.subheader("Top 10 Confirmed Drug → Symptom Pairs")
@@ -1017,14 +1147,14 @@ ADR determination with full, traceable reasoning.
             for m in row["_medications_parsed"].get("medications", []):
                 if not isinstance(m, dict):
                     continue
-                abbr = m.get("text", "").strip()
-                name = m.get("medication", "").strip()
+                abbr = _s(m.get("text")).strip()
+                name = _s(m.get("medication")).strip()
                 if abbr:
                     abbr_map[abbr.lower()] = name if name else abbr
             for item in row["_validation_parsed"].get("results", []):
                 if not isinstance(item, dict):
                     continue
-                drug = item.get("drug", "").strip()
+                drug = _s(item.get("drug")).strip()
                 sym  = item.get("symptom", "")
                 if isinstance(sym, list): sym = ", ".join(sym)
                 sym = sym.strip()
@@ -1049,7 +1179,7 @@ ADR determination with full, traceable reasoning.
         margin=dict(t=10, b=10, l=10, r=10),
         coloraxis_showscale=False,
     )
-    st.plotly_chart(fig_tp, width='stretch')
+    _plot(fig_tp)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1059,27 +1189,60 @@ elif page == "Note Browser":
     st.title("Note Browser")
 
     with st.expander("Filters", expanded=True):
-        f1, f2, f3 = st.columns(3)
+        st.caption("One filter per step of the framework. Combine them — for example "
+                   "*Final result: No ADR* with *ADR candidates: Extracted* shows notes "
+                   "where candidates were found but none was confirmed.")
+        f1, f2, f3, f4 = st.columns(4)
         with f1:
-            model_filter = st.multiselect(
-                "Final ADR Label",
-                options=[0, 1],
-                default=[0, 1],
-                format_func=lambda x: "No ADR" if x == 0 else "ADR Positive",
+            cand_filter = st.selectbox(
+                "① ADR candidates",
+                ["All", "Extracted", "None extracted"],
+                help="Whether the ADR Candidate agent proposed any drug–symptom pair.",
             )
         with f2:
-            conf_adr_filter = st.selectbox(
-                "Confirmed ADRs",
-                ["All", "Has Confirmed ADRs", "No Confirmed ADRs"],
+            confd_filter = st.selectbox(
+                "② Confounder check",
+                ["All", "Rejected a candidate", "Rejected none"],
+                help="Whether the Confounder agent judged at least one candidate "
+                     "to have another cause (No ADR).",
             )
         with f3:
-            search_id = st.text_input("Search by ID", placeholder="Enter ID...")
+            val_filter = st.selectbox(
+                "③ Validation",
+                ["All", "Restored a rejected candidate", "Restored none"],
+                help="Whether a candidate the Confounder agent rejected is "
+                     "nevertheless in the final output.",
+            )
+        with f4:
+            final_filter = st.selectbox(
+                "Final result",
+                ["All", "ADR Positive", "No ADR"],
+                help="The framework's final verdict for the note.",
+            )
+        search_id = st.text_input("Search by ID", placeholder="Enter ID...")
 
-    filtered = df[df["validation_side_effect_binary"].isin(model_filter)].copy()
-    if conf_adr_filter == "Has Confirmed ADRs":
-        filtered = filtered[filtered["n_validated"] > 0]
-    elif conf_adr_filter == "No Confirmed ADRs":
-        filtered = filtered[filtered["n_validated"] == 0]
+    @st.cache_data(show_spinner=False)
+    def _browser_cases(_df, data_file="", ver=0):
+        return [note_cases(r) for _, r in _df.iterrows()]
+
+    _cases = _browser_cases(df, data_file=st.session_state.get("data_file", ""),
+                            ver=st.session_state.get("_data_version", 0))
+    df["_cases"]      = [c for c, _ in _cases]
+    df["n_not_final"] = [n for _, n in _cases]
+
+    _REJECTED = {"🟡 Removed by Confounder", "🟢 Restored by Validation"}
+    _rejected = df["_cases"].apply(lambda c: bool(c & _REJECTED))
+    _restored = df["_cases"].apply(lambda c: "🟢 Restored by Validation" in c)
+    _keep = pd.Series(True, index=df.index)
+    if cand_filter != "All":
+        _keep &= (df["n_adrs"] > 0) == (cand_filter == "Extracted")
+    if confd_filter != "All":
+        _keep &= _rejected == (confd_filter == "Rejected a candidate")
+    if val_filter != "All":
+        _keep &= _restored == (val_filter == "Restored a rejected candidate")
+    if final_filter != "All":
+        _keep &= (df["validation_side_effect_binary"] == 1) == (final_filter == "ADR Positive")
+    filtered = df[_keep].copy()
     if search_id.strip():
         filtered = filtered[filtered["id_note"].str.contains(search_id.strip())]
 
@@ -1087,24 +1250,32 @@ elif page == "Note Browser":
 
     # ── Table ────────────────────────────────────────────────────────────────
     tbl = filtered[["id_note", "validation_side_effect_binary",
-                     "n_all_drugs", "n_adrs", "n_validated"]].rename(columns={
+                     "n_all_drugs", "n_adrs", "n_not_final", "n_validated"]].rename(columns={
         "id_note":                       "ID",
         "validation_side_effect_binary": "Final ADR",
         "n_all_drugs":                   "# Medications",
         "n_adrs":                        "# ADR Candidates",
+        "n_not_final":                   "# Not in Final",
         "n_validated":                   "# Confirmed ADRs",
     }).reset_index(drop=True)
 
-    st.dataframe(
+    st.caption("Click a row (any cell, e.g. the ID) to open that note below.")
+    _tbl_event = st.dataframe(
         tbl,
         width='stretch',
         height=260,
         hide_index=True,
+        on_select="rerun",
+        selection_mode=["single-row", "single-cell"],
+        key="browser_table",
         column_config={
             "ID": st.column_config.TextColumn("ID", width="small"),
             "Final ADR": st.column_config.NumberColumn("Final ADR", format="%d", width="small"),
             "# Medications": st.column_config.NumberColumn("# Medications", format="%d", width="small"),
             "# ADR Candidates": st.column_config.NumberColumn("# ADR Candidates", format="%d", width="small"),
+            "# Not in Final": st.column_config.NumberColumn(
+                "# Not in Final", format="%d", width="small",
+                help="ADR candidates that are not in the final output."),
             "# Confirmed ADRs": st.column_config.NumberColumn("# Confirmed ADRs", format="%d", width="small"),
         },
     )
@@ -1112,8 +1283,20 @@ elif page == "Note Browser":
     # ── Note selection: selectbox (scroll ↕ or type to filter) ──────────
     note_ids = filtered["id_note"].tolist()
 
+    # A click in the table selects the note. Only a *new* click moves the
+    # dropdown, so the dropdown can still be used on its own afterwards.
+    _sel = getattr(_tbl_event, "selection", None) or {}
+    _rows = list(_sel.get("rows") or []) or [c[0] for c in (_sel.get("cells") or [])]
+    _clicked = note_ids[_rows[0]] if _rows and _rows[0] < len(note_ids) else None
+    if _clicked != st.session_state.get("_browser_last_click"):
+        st.session_state["_browser_last_click"] = _clicked
+        if _clicked is not None:
+            st.session_state["browser_id_select"] = _clicked
+    if st.session_state.get("browser_id_select") not in note_ids:
+        st.session_state["browser_id_select"] = None
+
     selected_note = st.selectbox(
-        "Select ID to view details",
+        "Or select an ID to view details",
         options=note_ids,
         index=None,
         placeholder="— Select or type a note ID —",
@@ -1130,7 +1313,18 @@ elif page == "Note Browser":
         h2.metric("Model Final Verdict", final_lbl)
         h3.metric("Confirmed ADRs",      int(row["n_validated"]))
 
-        tab_meds, tab_reason, tab_final = st.tabs(
+        # Original note stays on the left while the tabs on the right change,
+        # so each quote and judgment can be read against the note.
+        st.markdown(
+            """<style>
+            div[data-testid="stColumn"]:has(.note-pane-anchor) {
+                position: sticky; top: 3.75rem; align-self: flex-start;
+            }
+            </style>""",
+            unsafe_allow_html=True,
+        )
+        col_note, col_tabs = st.columns([1, 1], gap="medium")
+        tab_meds, tab_reason, tab_final = col_tabs.tabs(
             ["Medications", "Reasoning Process", "Final Result"]
         )
 
@@ -1152,23 +1346,9 @@ elif page == "Note Browser":
             adrs  = row["_adr_parsed"].get("adr_candidates", [])
             confs = row["_confounder_parsed"].get("results", [])
             cv_qs = row["_confounder_val_parsed"].get("validation_questions", [])
-
-            def find_confounder(drug, confs):
-                for r in confs:
-                    if not isinstance(r, dict):
-                        continue
-                    if r.get("drug", "").strip().upper() == drug.strip().upper():
-                        return r
-                return None
-
-            def find_cv_question(drug, cv_qs):
-                for vq in cv_qs:
-                    if not isinstance(vq, dict):
-                        continue
-                    cand = vq.get("adr_candidate", "")
-                    if drug.strip().upper() in cand.upper():
-                        return vq
-                return None
+            final_items = row["_validation_parsed"].get("results", [])
+            if not isinstance(final_items, list):
+                final_items = []
 
             if not adrs:
                 st.info("No ADR candidates were extracted from this note.")
@@ -1184,20 +1364,16 @@ elif page == "Note Browser":
                     symptom = adr.get("symptom", "-")
                     text    = adr.get("text", "")
 
-                    conf   = find_confounder(drug, confs)
+                    conf   = find_confounder(drug, confs, symptom)
                     cv_q   = find_cv_question(drug, cv_qs)
 
                     conf_status = conf.get("status", "?") if conf else None
                     cv_verdict  = cv_q.get("validation_verdict", "?") if cv_q else None
 
-                    if cv_verdict == "Correct" and conf_status == "Yes ADR":
-                        badge = "🔴 Confirmed ADR"
-                    elif conf_status == "No ADR":
-                        badge = "🟡 Removed by Confounder"
-                    elif cv_verdict == "Incorrect":
-                        badge = "🟠 Reversed by Validation"
-                    else:
-                        badge = "⚪ Unclear"
+                    n_same   = sum(1 for x in adrs
+                                   if isinstance(x, dict) and _norm(x.get("drug")) == _norm(drug))
+                    is_final = in_final(drug, symptom, final_items, n_same)
+                    badge    = candidate_badge(conf_status, cv_verdict, is_final)
 
                     with st.expander(f"**{drug}  →  {symptom}**   |   {badge}", expanded=True):
 
@@ -1270,6 +1446,134 @@ elif page == "Note Browser":
             else:
                 result_str = val_data.get("result", "No Side Effect")
                 st.info(f"Final result: {result_str}")
+
+        # ── Left pane: original note with the quoted evidence marked ────
+        # The cards on the right show only what the agents quoted. This pane
+        # shows the whole note, so a reviewer can read each quote in context and look for
+        # reactions that no agent proposed.
+        with col_note:
+            st.markdown('<span class="note-pane-anchor"></span>**Original Note**',
+                        unsafe_allow_html=True)
+            import html as _html
+            import re as _re
+
+            note_col = next(
+                (c for c in ("note_preprocessed", "text", "note")
+                 if c in df.columns and isinstance(row.get(c), str) and row.get(c).strip()),
+                None,
+            )
+            if note_col is None:
+                st.info("This file has no note text column "
+                        "(`note_preprocessed`, `text` or `note`), so the original "
+                        "note cannot be shown.")
+            else:
+                note_text = row[note_col]
+
+                # (rank, label, colour): a higher rank wins where quotes overlap.
+                KINDS = {
+                    "final":     (3, "In final output",          "#FCA5A5"),
+                    "removed":   (2, "Candidate, not in final",  "#FDE68A"),
+                    "candidate": (1, "Candidate",                "#E2E8F0"),
+                }
+
+                def _locate(quote):
+                    """Character ranges of `quote` in the note; whitespace and
+                    letter case may differ. Empty when it is not there verbatim."""
+                    words = str(quote).split()
+                    if not words:
+                        return []
+                    pattern = r"\s+".join(_re.escape(w) for w in words)
+                    return [m.span() for m in _re.finditer(pattern, note_text, _re.IGNORECASE)]
+
+                marks, missing = [], []
+                for adr in adrs:
+                    if not isinstance(adr, dict):
+                        continue
+                    drug, symptom = adr.get("drug", "-"), adr.get("symptom", "-")
+                    if isinstance(symptom, list):
+                        symptom = ", ".join(str(x) for x in symptom)
+                    quote = adr.get("text", "")
+                    if isinstance(quote, list):
+                        quote = " ".join(str(x) for x in quote)
+                    n_same = sum(1 for x in adrs
+                                 if isinstance(x, dict) and _norm(x.get("drug")) == _norm(drug))
+                    kind = "final" if in_final(drug, symptom, final_items, n_same) else "removed"
+                    spans = _locate(quote) if quote else []
+                    if spans:
+                        marks += [(a, b, kind, f"{drug} → {symptom}") for a, b in spans]
+                    else:
+                        missing.append((f"{drug} → {symptom}", quote, KINDS[kind][1]))
+                # Pairs the final agent added on its own (not among the candidates).
+                cand_drugs = {_norm(x.get("drug")) for x in adrs if isinstance(x, dict)}
+                for item in final_items:
+                    if not isinstance(item, dict) or _norm(item.get("drug")) in cand_drugs:
+                        continue
+                    drug, symptom = item.get("drug", "-"), item.get("symptom", "-")
+                    if isinstance(symptom, list):
+                        symptom = ", ".join(str(x) for x in symptom)
+                    quote = item.get("text", "")
+                    if isinstance(quote, list):
+                        quote = " ".join(str(x) for x in quote)
+                    spans = _locate(quote) if quote else []
+                    if spans:
+                        marks += [(a, b, "final", f"{drug} → {symptom}") for a, b in spans]
+                    else:
+                        missing.append((f"{drug} → {symptom}", quote, KINDS["final"][1]))
+
+                # One kind per character, highest rank wins; then emit runs.
+                owner = [None] * len(note_text)
+                for a, b, kind, label in sorted(marks, key=lambda m: KINDS[m[2]][0]):
+                    for i in range(a, b):
+                        owner[i] = (kind, label)
+                parts, i = [], 0
+                while i < len(note_text):
+                    j = i
+                    while j < len(note_text) and owner[j] == owner[i]:
+                        j += 1
+                    chunk = _html.escape(note_text[i:j])
+                    if owner[i] is None:
+                        parts.append(chunk)
+                    else:
+                        kind, label = owner[i]
+                        parts.append(
+                            f'<mark title="{_html.escape(label)} — {KINDS[kind][1]}" '
+                            f'style="background:{KINDS[kind][2]};color:#0F172A;'
+                            f'padding:1px 2px;border-radius:3px;">{chunk}</mark>'
+                        )
+                    i = j
+
+                used = [k for k in ("final", "removed") if any(m[2] == k for m in marks)]
+                if used:
+                    st.markdown(
+                        " &nbsp; ".join(
+                            f'<span style="background:{KINDS[k][2]};color:#0F172A;padding:2px 8px;'
+                            f'border-radius:3px;font-size:13px;">{KINDS[k][1]}</span>' for k in used
+                        ) + ' &nbsp; <span style="color:#64748B;font-size:13px;">'
+                            'Hover over a marked passage to see its drug → symptom pair.</span>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.caption("No quoted evidence could be marked in this note.")
+
+                st.markdown(
+                    '<div style="white-space:pre-wrap;line-height:1.7;font-size:14px;'
+                    'border:1px solid #E2E8F0;border-radius:8px;padding:16px;'
+                    'max-height:62vh;overflow-y:auto;background:#FFFFFF;color:#1E293B;">'
+                    + "".join(parts) + "</div>",
+                    unsafe_allow_html=True,
+                )
+
+                if missing:
+                    st.warning(
+                        f"{len(missing)} quote(s) could not be found word for word in the note. "
+                        "Check these against the text above."
+                    )
+                    for label, quote, status in missing:
+                        with st.expander(f"{label}   |   {status}"):
+                            if quote:
+                                st.code(quote, language="")
+                            else:
+                                st.markdown("*(The agent gave no quote for this pair.)*")
     else:
         st.info("Select a Note ID from the dropdown above to view detailed note analysis.")
 
@@ -1291,8 +1595,8 @@ elif page == "Drug & ADR Analysis":
             abbr_map = {}
             for m in row["_medications_parsed"].get("medications", []):
                 if not isinstance(m, dict): continue
-                abbr = m.get("text", "").strip()
-                name = m.get("medication", "").strip()
+                abbr = _s(m.get("text")).strip()
+                name = _s(m.get("medication")).strip()
                 if abbr:
                     abbr_map[abbr.lower()] = name if name else abbr
 
@@ -1302,19 +1606,19 @@ elif page == "Drug & ADR Analysis":
 
             for a in row["_adr_parsed"].get("adr_candidates", []):
                 if not isinstance(a, dict): continue
-                drug    = a.get("drug", "").strip()
-                symptom = a.get("symptom", "").strip()
+                drug    = _s(a.get("drug")).strip()
+                symptom = _s(a.get("symptom")).strip()
                 text    = a.get("text", "")
                 norm    = abbr_map.get(drug.lower(), drug) if drug else drug
                 if not norm: continue
 
                 conf_status, cv_verdict = None, None
                 for c in confs_list:
-                    if isinstance(c, dict) and c.get("drug","").strip().upper() == drug.upper():
+                    if isinstance(c, dict) and _s(c.get("drug")).strip().upper() == drug.upper():
                         conf_status = c.get("status")
                         break
                 for vq in cv_list:
-                    if isinstance(vq, dict) and drug.upper() in vq.get("adr_candidate","").upper():
+                    if isinstance(vq, dict) and drug.upper() in _s(vq.get("adr_candidate")).upper():
                         cv_verdict = vq.get("validation_verdict")
                         break
 
@@ -1329,7 +1633,7 @@ elif page == "Drug & ADR Analysis":
             # ── Confirmed ADRs ─────────────────────────────────────────────
             for item in row["_validation_parsed"].get("results", []):
                 if not isinstance(item, dict): continue
-                drug    = item.get("drug", "").strip()
+                drug    = _s(item.get("drug")).strip()
                 symptom = item.get("symptom", "")
                 if isinstance(symptom, list): symptom = ", ".join(symptom)
                 symptom = symptom.strip()
@@ -1354,7 +1658,7 @@ elif page == "Drug & ADR Analysis":
             for m in parsed.get("medications", []):
                 if not isinstance(m, dict):
                     continue
-                name = m.get("medication", "").strip()
+                name = _s(m.get("medication")).strip()
                 if name:
                     all_meds.append(name)
         return Counter(all_meds)
@@ -1370,15 +1674,15 @@ elif page == "Drug & ADR Analysis":
             for m in row["_medications_parsed"].get("medications", []):
                 if not isinstance(m, dict):
                     continue
-                abbr = m.get("text", "").strip()
-                name = m.get("medication", "").strip()
+                abbr = _s(m.get("text")).strip()
+                name = _s(m.get("medication")).strip()
                 if abbr:
                     abbr_map[abbr.lower()] = name if name else abbr
             for a in row["_adr_parsed"].get("adr_candidates", []):
                 if not isinstance(a, dict):
                     continue
-                drug    = a.get("drug", "").strip()
-                symptom = a.get("symptom", "").strip()
+                drug    = _s(a.get("drug")).strip()
+                symptom = _s(a.get("symptom")).strip()
                 # Use standardized name if abbreviation exists, else keep as-is
                 normalized = abbr_map.get(drug.lower(), drug) if drug else drug
                 if normalized: drug_cnts[normalized] += 1
@@ -1400,8 +1704,8 @@ elif page == "Drug & ADR Analysis":
             for m in row["_medications_parsed"].get("medications", []):
                 if not isinstance(m, dict):
                     continue
-                abbr = m.get("text", "").strip()
-                name = m.get("medication", "").strip()
+                abbr = _s(m.get("text")).strip()
+                name = _s(m.get("medication")).strip()
                 if abbr:
                     abbr_map[abbr.lower()] = name if name else abbr
 
@@ -1409,7 +1713,7 @@ elif page == "Drug & ADR Analysis":
             for item in row["_validation_parsed"].get("results", []):
                 if not isinstance(item, dict):
                     continue
-                drug    = item.get("drug", "").strip()
+                drug    = _s(item.get("drug")).strip()
                 symptom = item.get("symptom", "")
                 if isinstance(symptom, list): symptom = ", ".join(symptom)
                 symptom = symptom.strip()
@@ -1474,7 +1778,7 @@ elif page == "Drug & ADR Analysis":
                           color="Count", color_continuous_scale="Blues")
         fig_meds.update_layout(yaxis=dict(autorange="reversed"),
                                margin=dict(t=10, b=10, l=10, r=10), coloraxis_showscale=False)
-        st.plotly_chart(fig_meds, width='stretch')
+        _plot(fig_meds)
 
     with col2:
         st.subheader("Medications in Confirmed ADRs")
@@ -1483,7 +1787,7 @@ elif page == "Drug & ADR Analysis":
                                 color="Count", color_continuous_scale="Oranges")
         fig_conf_drugs.update_layout(yaxis=dict(autorange="reversed"),
                                      margin=dict(t=10, b=10, l=10, r=10), coloraxis_showscale=False)
-        st.plotly_chart(fig_conf_drugs, width='stretch')
+        _plot(fig_conf_drugs)
 
     # Section 2
     st.divider()
@@ -1525,7 +1829,7 @@ elif page == "Drug & ADR Analysis":
         margin=dict(t=10, b=10, l=10, r=10),
         coloraxis_showscale=False,
     )
-    st.plotly_chart(fig_sym, width='stretch')
+    _plot(fig_sym)
 
     top_pairs = pd.DataFrame(val_pair_cnts.most_common(top_n_s2), columns=["Pair", "Count"])
     fig_pair = px.bar(top_pairs, x="Count", y="Pair", orientation="h",
@@ -1536,7 +1840,7 @@ elif page == "Drug & ADR Analysis":
         margin=dict(t=40, b=10, l=10, r=10),
         coloraxis_showscale=False,
     )
-    st.plotly_chart(fig_pair, width='stretch')
+    _plot(fig_pair)
 
     # ══════════════════════════════════════════════════════════════════════════
     # Section 3 – Drug Detail View
@@ -1602,7 +1906,7 @@ elif page == "Drug & ADR Analysis":
                         margin=dict(t=10, b=10, l=10, r=10),
                         coloraxis_showscale=False,
                     )
-                    st.plotly_chart(_fig_c, width='stretch')
+                    _plot(_fig_c)
 
                 st.dataframe(
                     pd.DataFrame(_cands),
@@ -1644,7 +1948,7 @@ elif page == "Drug & ADR Analysis":
                         margin=dict(t=10, b=10, l=10, r=10),
                         coloraxis_showscale=False,
                     )
-                    st.plotly_chart(_fig_v, width='stretch')
+                    _plot(_fig_v)
 
                 st.dataframe(
                     pd.DataFrame(_confs),

@@ -36,7 +36,7 @@ multi-agent-ADR-detection/
 │   ├── app.py          # Streamlit interactive dashboard
 │   ├── .env.example    # API key template for dashboard
 │   ├── requirements.txt
-│   ├── note_sample.xlsx            # Sample input file
+│   ├── demo_results_100.xlsx       # 100 synthetic notes with illustrative outputs (demo data)
 │   ├── Multi-Agent_Framework.png   # Framework diagram
 │   └── note_example.jpg            # Input format example
 ├── docs/
@@ -121,11 +121,13 @@ python pipeline.py data.xlsx --style narrative --note-col text
 python pipeline.py data.xlsx --style narrative --note-col text --model anthropic/claude-sonnet-4
 ```
 
-**Quick test with sample data:**
+**Quick test with the demo notes** (synthetic; `--limit 3` processes only the first three):
 
 ```bash
-python pipeline.py dashboard/note_sample.xlsx --style shorthand --note-col note_preprocessed
+python pipeline.py dashboard/demo_results_100.xlsx --style shorthand --note-col note_preprocessed --limit 3
 ```
+
+The demo file already holds illustrative outputs; the pipeline replaces them with the model's own and writes `dashboard/demo_results_100_results.xlsx`.
 
 **Arguments:**
 
@@ -136,6 +138,7 @@ python pipeline.py dashboard/note_sample.xlsx --style shorthand --note-col note_
 | `--note-col` | auto | Column containing note text (`note_preprocessed` for shorthand, `text` for narrative) |
 | `--model` | `google/gemini-3-flash-preview` | OpenRouter model name |
 | `--limit` | all rows | Process only the first N rows (smoke test) |
+| `--final-only` | off | Call the ADR agent once, after Step 3, and skip its Step 1 and Step 2 runs. Those two runs feed nothing forward, so the final result comes from the same inputs; this saves two LLM calls per note but leaves out the per-step `adr_candidates_side_effect` and `confounder_side_effect` columns. The dashboard runs the pipeline this way |
 
 **Output:** `<input_name>_results.xlsx` — a single file containing all intermediate and final columns.
 
@@ -157,13 +160,15 @@ The dashboard provides:
 - **Single Note**: Paste a single clinical note for instant analysis
 - **Note Style Selection**: Choose between shorthand and narrative
 - **Overview**: ADR distribution charts and top drug–symptom pairs
-- **Note Browser**: Drill into individual notes with full reasoning trace
+- **Note Browser**: Filter notes by what happened at each step, then read the original note side by side with the full reasoning trace
 - **Drug & ADR Analysis**: Explore ADR profiles per drug across all notes
 
 <p align="center">
   <img src="docs/screenshots/interface_overview.png" width="800"/>
   <br><em>Dataset-level overview — final label distribution, top confirmed ADR drugs, and frequent drug–symptom pairs</em>
 </p>
+
+> Screenshots use `dashboard/demo_results_100.xlsx`: 100 synthetic notes with illustrative outputs written from templates. No patient record was used, and the outputs shown were not produced by a language model. To try the dashboard without an API key, start it and open `http://localhost:8501/?file=demo_results_100.xlsx`.
 
 <details>
 <summary><b>View all dashboard pages</b> (click to expand)</summary>
@@ -176,12 +181,19 @@ The dashboard provides:
 
 Upload CSV/XLSX files containing multiple clinical notes or paste a single note as free text. Select note format, choose input columns, and execute the ADR detection pipeline.
 
-#### Note Browser — Reasoning Process
+#### Note Browser — Filters
+<p align="center">
+  <img src="docs/screenshots/interface_filters.png" width="800"/>
+</p>
+
+One filter per step of the framework: whether ADR candidates were extracted, whether the Confounder agent rejected a candidate, whether Validation restored a rejected candidate, and the final result. Combining them finds, for example, notes judged *No ADR* in which candidates were nevertheless extracted. Click a row to open the note.
+
+#### Note Browser — Original Note and Reasoning Process
 <p align="center">
   <img src="docs/screenshots/interface_reasoning.png" width="800"/>
 </p>
 
-Inspect intermediate outputs for each note: ADR candidate extraction, confounder judgment, confounder validation with note-grounded evidence, and final adjudication. This view enables transparent review of how each ADR decision was derived.
+The original note stays on the left while the tabs on the right show the intermediate outputs: ADR candidate extraction, confounder judgment, confounder validation, and final adjudication. Quoted evidence is marked in the note (red: in the final output; yellow: a candidate that is not in the final output), and quotes that cannot be found word for word are listed separately. Candidates removed along the way remain visible, so a reviewer can check them against the note.
 
 #### Drug & ADR Analysis
 <p align="center">
@@ -232,6 +244,8 @@ The pipeline adds the following columns to the output file:
 | `validation_side_effect` | 3 | **Final ADR detection** (JSON) |
 | `validation_side_effect_binary` | 3 | **Final binary label** (0/1) |
 | `failed_steps` | — | Agent calls that were lost for that row (empty when all were answered) |
+
+With `--final-only` (and therefore in files produced through the dashboard), the four `adr_candidates_side_effect*` and `confounder_side_effect*` columns are not written.
 
 A row with a non-empty `failed_steps` is **missing data, not a negative finding**. An unparseable response and a genuine "no ADR" both come out as an empty result, so scoring the former as 0 would understate recall. When any row is affected, the pipeline prints a second evaluation report with those rows excluded.
 

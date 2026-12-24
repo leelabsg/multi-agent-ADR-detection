@@ -20,6 +20,11 @@ Options:
     --note-col    Column name containing the clinical note text
     --model       OpenRouter model name  (default: google/gemini-3-flash-preview)
     --limit       Process only the first N rows (smoke test)
+    --final-only  Call the ADR agent once, after Step 3, and skip its two
+                  intermediate runs. The final result is produced from the same
+                  inputs either way: the intermediate runs feed nothing forward
+                  and exist to report per-step performance. Used by the
+                  dashboard; saves two LLM calls per note.
 
 Output:
     <input>_results.xlsx — each agent's output, the three *_side_effect columns
@@ -196,7 +201,8 @@ def run_adr_detection(df, input_confounder_col, output_col, agent,
 # ============================================================================
 # Main Pipeline
 # ============================================================================
-def process_pipeline(filename, style, note_col, model, limit=None):
+def process_pipeline(filename, style, note_col, model, limit=None,
+                     final_only=False):
     base_name, ext = os.path.splitext(filename)
     df = pd.read_excel(filename)
     if limit:
@@ -230,6 +236,9 @@ def process_pipeline(filename, style, note_col, model, limit=None):
           f"{f' + {PARSE_RETRIES} full retries' if PARSE_RETRIES else ''}")
     print("  provider    = auto (zdr + data_collection=deny, allow_fallbacks)")
     print("  >> skip_empty = False   json_mode = True")
+    if final_only:
+        print("  >> final_only = True    (ADR agent runs once, after Step 3; "
+              "no per-step columns)")
 
     # ==================================================================
     # STEP 1: Initial Extraction & De-Novo Detection
@@ -264,10 +273,13 @@ def process_pipeline(filename, style, note_col, model, limit=None):
             df.at[i, "medications"] = {"medications": []}
             df.at[i, "ADR_candidates"] = {"adr_candidates": []}
 
-    df = run_adr_detection(df, None, "adr_candidates_side_effect", adr_agent,
-                           note_col, style, failed_rows)
-    df["adr_candidates_side_effect_binary"] = (
-        df["adr_candidates_side_effect"].apply(classify_certainty))
+    # The ADR agent's Step 1 and Step 2 runs are reporting-only: no later step
+    # reads their output. --final-only skips them.
+    if not final_only:
+        df = run_adr_detection(df, None, "adr_candidates_side_effect",
+                               adr_agent, note_col, style, failed_rows)
+        df["adr_candidates_side_effect_binary"] = (
+            df["adr_candidates_side_effect"].apply(classify_certainty))
     print("Step 1 complete.")
 
     # ==================================================================
@@ -290,10 +302,11 @@ def process_pipeline(filename, style, note_col, model, limit=None):
             failed_rows[i].add("confounders")
             df.at[i, "confounders"] = {"results": []}
 
-    df = run_adr_detection(df, "confounders", "confounder_side_effect",
-                           adr_agent, note_col, style, failed_rows)
-    df["confounder_side_effect_binary"] = (
-        df["confounder_side_effect"].apply(classify_certainty))
+    if not final_only:
+        df = run_adr_detection(df, "confounders", "confounder_side_effect",
+                               adr_agent, note_col, style, failed_rows)
+        df["confounder_side_effect_binary"] = (
+            df["confounder_side_effect"].apply(classify_certainty))
     print("Step 2 complete.")
 
     # ==================================================================
@@ -349,8 +362,10 @@ def process_pipeline(filename, style, note_col, model, limit=None):
 
     BaseAgent.report_stats()
 
-    for col in ("adr_candidates_side_effect", "confounder_side_effect",
-                "validation_side_effect"):
+    eval_cols = (("validation_side_effect",) if final_only else
+                 ("adr_candidates_side_effect", "confounder_side_effect",
+                  "validation_side_effect"))
+    for col in eval_cols:
         evaluate_performance(df, col, label_col="label")
         evaluate_excluding_failures(df, col, label_col="label")
 
@@ -376,6 +391,11 @@ def main():
                         help="OpenRouter model id")
     parser.add_argument("--limit", type=int, default=None,
                         help="Process only the first N rows (smoke test)")
+    parser.add_argument("--final-only", action="store_true",
+                        help="Call the ADR agent only after Step 3 and skip "
+                             "its Step 1 and Step 2 runs, which feed nothing "
+                             "forward. Same final result, two fewer LLM calls "
+                             "per note, no per-step columns")
     args = parser.parse_args()
 
     if not os.path.exists(args.filename):
@@ -393,7 +413,7 @@ def main():
         "note_preprocessed" if args.style == "shorthand" else "text")
 
     process_pipeline(args.filename, args.style, note_col, args.model,
-                     limit=args.limit)
+                     limit=args.limit, final_only=args.final_only)
 
 
 if __name__ == "__main__":
