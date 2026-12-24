@@ -188,6 +188,14 @@ def _s(v):
 
 
 # ── Data loading ──────────────────────────────────────────────────────────────
+LEGACY_COLUMNS = {
+    "confounders": "alternative_causes",
+    "confounder_validation": "alternative_cause_validation",
+    "confounder_side_effect": "alternative_cause_side_effect",
+    "confounder_side_effect_binary": "alternative_cause_side_effect_binary",
+}
+
+
 @st.cache_data
 def load_data(filepath, id_col="id_note"):
     # Convert relative path to absolute (supports output/ subfolder)
@@ -198,9 +206,13 @@ def load_data(filepath, id_col="id_note"):
     else:
         df = pd.read_excel(filepath)
 
+    # Result files written before the agents were renamed use these column names.
+    df = df.rename(columns={k: v for k, v in LEGACY_COLUMNS.items()
+                            if k in df.columns and v not in df.columns})
+
     # ── Initialize pipeline output columns if missing (raw input fallback) ──
-    for _col in ["medications", "ADR_candidates", "confounders",
-                 "validation_side_effect", "confounder_validation"]:
+    for _col in ["medications", "ADR_candidates", "alternative_causes",
+                 "validation_side_effect", "alternative_cause_validation"]:
         if _col not in df.columns:
             df[_col] = "{}"
     for _col in ["validation_side_effect_binary"]:
@@ -222,13 +234,13 @@ def load_data(filepath, id_col="id_note"):
 
     df["_medications_parsed"]    = df["medications"].apply(safe_parse)
     df["_adr_parsed"]            = df["ADR_candidates"].apply(safe_parse)
-    df["_confounder_parsed"]     = df["confounders"].apply(safe_parse)
+    df["_altcause_parsed"]     = df["alternative_causes"].apply(safe_parse)
     df["_validation_parsed"]     = df["validation_side_effect"].apply(safe_parse)
-    df["_confounder_val_parsed"] = df["confounder_validation"].apply(safe_parse)
+    df["_altcause_val_parsed"] = df["alternative_cause_validation"].apply(safe_parse)
 
     df["n_meds"]       = df["_medications_parsed"].apply(lambda d: len(d.get("medications", [])))
     df["n_adrs"]       = df["_adr_parsed"].apply(lambda d: len(d.get("adr_candidates", [])))
-    df["n_confounders"]= df["_confounder_parsed"].apply(lambda d: len(d.get("results", [])))
+    df["n_alt_causes"]= df["_altcause_parsed"].apply(lambda d: len(d.get("results", [])))
     df["n_validated"]  = df["_validation_parsed"].apply(lambda d: len(d.get("results", [])))
 
     # id_note: use specified column, or auto-generate (1, 2, 3, ...)
@@ -285,10 +297,10 @@ def _norm(x):
         x = ", ".join(str(i) for i in x)
     return str(x or "").strip().upper()
 
-def find_confounder(drug, confs, symptom=""):
+def find_alt_cause(drug, alts, symptom=""):
     # Prefer the entry with the same drug AND symptom: one note can hold
     # several candidates for the same drug with different symptoms.
-    same_drug = [r for r in confs
+    same_drug = [r for r in alts
                  if isinstance(r, dict) and _norm(r.get("drug")) == _norm(drug)]
     for r in same_drug:
         if _norm(r.get("symptom")) == _norm(symptom):
@@ -312,20 +324,20 @@ def in_final(drug, symptom, final_items, n_same_drug_cands=1):
             return True
     return False
 
-def candidate_badge(conf_status, cv_verdict, is_final):
+def candidate_badge(alt_status, cv_verdict, is_final):
     """Badge reflects what actually happened to the candidate.
-    The final output is the source of truth; confounder status and
+    The final output is the source of truth; alternative-cause status and
     validation verdict explain the path that led there."""
     if is_final:
-        if conf_status == "No ADR":
-            # Confounder agent rejected it, validation overturned the rejection.
+        if alt_status == "No ADR":
+            # Alternative-Cause Check rejected it, validation overturned the rejection.
             return "🟢 Restored by Validation"
         return "🔴 Confirmed ADR"
-    if conf_status == "No ADR":
-        return "🟡 Removed by Confounder"
-    if conf_status == "Yes ADR" and cv_verdict == "Incorrect":
+    if alt_status == "No ADR":
+        return "🟡 Removed by Alternative-Cause Check"
+    if alt_status == "Yes ADR" and cv_verdict == "Incorrect":
         return "🟠 Reversed by Validation"
-    if conf_status == "Yes ADR":
+    if alt_status == "Yes ADR":
         return "⚪ Not in Final Output"
     return "⚪ Unclear"
 
@@ -343,11 +355,11 @@ def note_cases(row):
     """(set of candidate badges and note-level codes that apply to the note,
     number of candidates that are not in the final output)."""
     adrs  = row["_adr_parsed"].get("adr_candidates", [])
-    confs = row["_confounder_parsed"].get("results", [])
-    cv_qs = row["_confounder_val_parsed"].get("validation_questions", [])
+    alts = row["_altcause_parsed"].get("results", [])
+    cv_qs = row["_altcause_val_parsed"].get("validation_questions", [])
     final_items = row["_validation_parsed"].get("results", [])
     adrs = [a for a in adrs if isinstance(a, dict)] if isinstance(adrs, list) else []
-    confs = confs if isinstance(confs, list) else []
+    alts = alts if isinstance(alts, list) else []
     cv_qs = cv_qs if isinstance(cv_qs, list) else []
     final_items = final_items if isinstance(final_items, list) else []
     positive = row["validation_side_effect_binary"] == 1
@@ -355,13 +367,13 @@ def note_cases(row):
     out, n_dropped = set(), 0
     for adr in adrs:
         drug, symptom = adr.get("drug", "-"), adr.get("symptom", "-")
-        conf = find_confounder(drug, confs, symptom)
+        alt = find_alt_cause(drug, alts, symptom)
         cv_q = find_cv_question(drug, cv_qs)
         n_same = sum(1 for x in adrs if _norm(x.get("drug")) == _norm(drug))
         is_final = in_final(drug, symptom, final_items, n_same)
         n_dropped += not is_final
         out.add(candidate_badge(
-            conf.get("status", "?") if conf else None,
+            alt.get("status", "?") if alt else None,
             cv_q.get("validation_verdict", "?") if cv_q else None,
             is_final,
         ))
@@ -403,15 +415,15 @@ def _bump_data_version():
 def _empty_dataframe():
     """Return a minimal empty DataFrame with all expected pipeline columns."""
     df = pd.DataFrame()
-    for _col in ["medications", "ADR_candidates", "confounders",
-                 "validation_side_effect", "confounder_validation"]:
+    for _col in ["medications", "ADR_candidates", "alternative_causes",
+                 "validation_side_effect", "alternative_cause_validation"]:
         df[_col] = pd.Series(dtype="object")
     for _col in ["validation_side_effect_binary"]:
         df[_col] = pd.Series(dtype="int64")
-    for _col in ["_medications_parsed", "_adr_parsed", "_confounder_parsed",
-                 "_validation_parsed", "_confounder_val_parsed"]:
+    for _col in ["_medications_parsed", "_adr_parsed", "_altcause_parsed",
+                 "_validation_parsed", "_altcause_val_parsed"]:
         df[_col] = pd.Series(dtype="object")
-    for _col in ["n_meds", "n_adrs", "n_confounders", "n_validated", "n_all_drugs"]:
+    for _col in ["n_meds", "n_adrs", "n_alt_causes", "n_validated", "n_all_drugs"]:
         df[_col] = pd.Series(dtype="int64")
     df["id_note"] = pd.Series(dtype="str")
     df["all_drugs_str"] = pd.Series(dtype="str")
@@ -691,9 +703,10 @@ if page == "Data Upload":
                 help="Column to use as the note identifier in Note Browser. Auto-generates 1, 2, 3… if not selected.",
             )
 
-            _PIPELINE_COLS      = ["medications", "ADR_candidates", "confounders",
-                                   "validation_side_effect", "confounder_validation"]
-            has_pipeline_output = all(c in file_cols for c in _PIPELINE_COLS)
+            _PIPELINE_COLS      = ["medications", "ADR_candidates", "alternative_causes",
+                                   "validation_side_effect", "alternative_cause_validation"]
+            has_pipeline_output = all(c in [LEGACY_COLUMNS.get(x, x) for x in file_cols]
+                                      for c in _PIPELINE_COLS)
 
             st.divider()
 
@@ -1053,12 +1066,12 @@ feeding the full candidate pool into Phase B.
             st.markdown("#### Phase B — Text-Grounded Screening")
             st.caption("Goal: maximise precision — verify every claim against source text.")
             st.markdown("""
-**④ Confounder Check**
+**④ Alternative-Cause Check**
 Investigates whether each symptom is better explained by an underlying
 condition or co-treatment rather than the suspected drug.
 
-**⑤ Confounder Validation**
-Verifies each confounder claim via **Evidence Spans** — direct quotes
+**⑤ Alternative-Cause Validation**
+Verifies each alternative-cause claim via **Evidence Spans** — direct quotes
 from the original note — blocking unsupported or hallucinated assertions.
 
 **⑥ ADR Final Detection**
@@ -1200,17 +1213,17 @@ elif page == "Note Browser":
                 help="Whether the ADR Candidate agent proposed any drug–symptom pair.",
             )
         with f2:
-            confd_filter = st.selectbox(
-                "② Confounder check",
+            altc_filter = st.selectbox(
+                "② Alternative-cause check",
                 ["All", "Rejected a candidate", "Rejected none"],
-                help="Whether the Confounder agent judged at least one candidate "
+                help="Whether the Alternative-Cause Check agent judged at least one candidate "
                      "to have another cause (No ADR).",
             )
         with f3:
             val_filter = st.selectbox(
                 "③ Validation",
                 ["All", "Restored a rejected candidate", "Restored none"],
-                help="Whether a candidate the Confounder agent rejected is "
+                help="Whether a candidate the Alternative-Cause Check agent rejected is "
                      "nevertheless in the final output.",
             )
         with f4:
@@ -1230,14 +1243,14 @@ elif page == "Note Browser":
     df["_cases"]      = [c for c, _ in _cases]
     df["n_not_final"] = [n for _, n in _cases]
 
-    _REJECTED = {"🟡 Removed by Confounder", "🟢 Restored by Validation"}
+    _REJECTED = {"🟡 Removed by Alternative-Cause Check", "🟢 Restored by Validation"}
     _rejected = df["_cases"].apply(lambda c: bool(c & _REJECTED))
     _restored = df["_cases"].apply(lambda c: "🟢 Restored by Validation" in c)
     _keep = pd.Series(True, index=df.index)
     if cand_filter != "All":
         _keep &= (df["n_adrs"] > 0) == (cand_filter == "Extracted")
-    if confd_filter != "All":
-        _keep &= _rejected == (confd_filter == "Rejected a candidate")
+    if altc_filter != "All":
+        _keep &= _rejected == (altc_filter == "Rejected a candidate")
     if val_filter != "All":
         _keep &= _restored == (val_filter == "Restored a rejected candidate")
     if final_filter != "All":
@@ -1344,8 +1357,8 @@ elif page == "Note Browser":
         # ── Tab 2: Reasoning process ──────────────────────────────────────────
         with tab_reason:
             adrs  = row["_adr_parsed"].get("adr_candidates", [])
-            confs = row["_confounder_parsed"].get("results", [])
-            cv_qs = row["_confounder_val_parsed"].get("validation_questions", [])
+            alts = row["_altcause_parsed"].get("results", [])
+            cv_qs = row["_altcause_val_parsed"].get("validation_questions", [])
             final_items = row["_validation_parsed"].get("results", [])
             if not isinstance(final_items, list):
                 final_items = []
@@ -1355,7 +1368,7 @@ elif page == "Note Browser":
             else:
                 st.caption(
                     f"**{len(adrs)} ADR candidate(s)** found — "
-                    "each card shows extraction evidence → confounder judgment → validation review."
+                    "each card shows extraction evidence → alternative-cause check → validation review."
                 )
                 for adr in adrs:
                     if not isinstance(adr, dict):
@@ -1364,16 +1377,16 @@ elif page == "Note Browser":
                     symptom = adr.get("symptom", "-")
                     text    = adr.get("text", "")
 
-                    conf   = find_confounder(drug, confs, symptom)
+                    alt   = find_alt_cause(drug, alts, symptom)
                     cv_q   = find_cv_question(drug, cv_qs)
 
-                    conf_status = conf.get("status", "?") if conf else None
+                    alt_status = alt.get("status", "?") if alt else None
                     cv_verdict  = cv_q.get("validation_verdict", "?") if cv_q else None
 
                     n_same   = sum(1 for x in adrs
                                    if isinstance(x, dict) and _norm(x.get("drug")) == _norm(drug))
                     is_final = in_final(drug, symptom, final_items, n_same)
-                    badge    = candidate_badge(conf_status, cv_verdict, is_final)
+                    badge    = candidate_badge(alt_status, cv_verdict, is_final)
 
                     with st.expander(f"**{drug}  →  {symptom}**   |   {badge}", expanded=True):
 
@@ -1387,20 +1400,20 @@ elif page == "Note Browser":
                         st.divider()
 
                         # Step 2
-                        st.markdown("##### ② Confounder Agent Judgment")
-                        if conf:
-                            icon = "✅" if conf_status == "Yes ADR" else "❌"
-                            st.markdown(f"**Verdict:** {icon} `{conf_status}`")
-                            reasoning = conf.get("reasoning", "")
+                        st.markdown("##### ② Alternative-Cause Check")
+                        if alt:
+                            icon = "✅" if alt_status == "Yes ADR" else "❌"
+                            st.markdown(f"**Verdict:** {icon} `{alt_status}`")
+                            reasoning = alt.get("reasoning", "")
                             if reasoning:
                                 st.markdown(f"**Reasoning:**  \n{reasoning}")
                         else:
-                            st.markdown("*(No confounder result available)*")
+                            st.markdown("*(No alternative-cause result available)*")
 
                         st.divider()
 
                         # Step 3
-                        st.markdown("##### ③ Confounder Validation")
+                        st.markdown("##### ③ Alternative-Cause Validation")
                         if cv_q:
                             icon2 = "✅" if cv_verdict == "Correct" else "❌"
                             st.markdown(f"**Validation Verdict:** {icon2} `{cv_verdict}`")
@@ -1587,7 +1600,7 @@ elif page == "Drug & ADR Analysis":
     @st.cache_data
     def build_drug_detail_index(_df, data_file="", ver=0):
         """Per-drug lookup: ADR candidates & confirmed ADRs across all notes."""
-        candidates = {}   # norm_drug → [{"Note ID", "Symptom", "Confounder", "Validation", "Source Text"}]
+        candidates = {}   # norm_drug → [{"Note ID", "Symptom", "Alt. Cause Check", "Validation", "Source Text"}]
         confirmed  = {}   # norm_drug → [{"Note ID", "Symptom", "Source Text", "Explanation"}]
 
         for _, row in _df.iterrows():
@@ -1601,8 +1614,8 @@ elif page == "Drug & ADR Analysis":
                     abbr_map[abbr.lower()] = name if name else abbr
 
             # ── ADR candidates ────────────────────────────────────────────
-            confs_list = row["_confounder_parsed"].get("results", [])
-            cv_list    = row["_confounder_val_parsed"].get("validation_questions", [])
+            alt_list = row["_altcause_parsed"].get("results", [])
+            cv_list    = row["_altcause_val_parsed"].get("validation_questions", [])
 
             for a in row["_adr_parsed"].get("adr_candidates", []):
                 if not isinstance(a, dict): continue
@@ -1612,10 +1625,10 @@ elif page == "Drug & ADR Analysis":
                 norm    = abbr_map.get(drug.lower(), drug) if drug else drug
                 if not norm: continue
 
-                conf_status, cv_verdict = None, None
-                for c in confs_list:
+                alt_status, cv_verdict = None, None
+                for c in alt_list:
                     if isinstance(c, dict) and _s(c.get("drug")).strip().upper() == drug.upper():
-                        conf_status = c.get("status")
+                        alt_status = c.get("status")
                         break
                 for vq in cv_list:
                     if isinstance(vq, dict) and drug.upper() in _s(vq.get("adr_candidate")).upper():
@@ -1625,7 +1638,7 @@ elif page == "Drug & ADR Analysis":
                 candidates.setdefault(norm, []).append({
                     "Note ID":     note_id,
                     "Symptom":     symptom,
-                    "Confounder":  conf_status or "—",
+                    "Alt. Cause Check": alt_status or "—",
                     "Validation":  cv_verdict  or "—",
                     "Source Text": text,
                 })
@@ -1915,7 +1928,7 @@ elif page == "Drug & ADR Analysis":
                     column_config={
                         "Note ID":     st.column_config.TextColumn("Note ID",     width="small"),
                         "Symptom":     st.column_config.TextColumn("Symptom",     width="medium"),
-                        "Confounder":  st.column_config.TextColumn("Confounder",  width="small"),
+                        "Alt. Cause Check": st.column_config.TextColumn("Alt. Cause Check", width="small"),
                         "Validation":  st.column_config.TextColumn("Validation",  width="small"),
                         "Source Text": st.column_config.TextColumn("Source Text", width="large"),
                     },

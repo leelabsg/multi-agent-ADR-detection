@@ -15,8 +15,8 @@ Clinical notes contain critical ADR information in diverse formats — from stru
 | **A — Discovery** | Context Agent | Converts shorthand notes into readable narrative (shorthand style only) |
 | | Medications Agent | Extracts all drug mentions (generic, brand, abbreviations, drug classes) |
 | | ADR Candidates Agent | Identifies all plausible drug–symptom pairs |
-| **B — Screening** | Confounders Check Agent | Flags candidates with alternative clinical explanations |
-| | Confounders Validation Agent | Verifies confounder claims against original note evidence spans |
+| **B — Screening** | Alternative-Cause Check Agent | Flags candidates with alternative clinical explanations |
+| | Alternative-Cause Validation Agent | Verifies alternative-cause claims against original note evidence spans |
 | | ADR Final Agent | Synthesizes all evidence into final ADR determinations |
 
 The framework supports two clinical note styles:
@@ -138,7 +138,7 @@ The demo file already holds illustrative outputs; the pipeline replaces them wit
 | `--note-col` | auto | Column containing note text (`note_preprocessed` for shorthand, `text` for narrative) |
 | `--model` | `google/gemini-3-flash-preview` | OpenRouter model name |
 | `--limit` | all rows | Process only the first N rows (smoke test) |
-| `--final-only` | off | Call the ADR agent once, after Step 3, and skip its Step 1 and Step 2 runs. Those two runs feed nothing forward, so the final result comes from the same inputs; this saves two LLM calls per note but leaves out the per-step `adr_candidates_side_effect` and `confounder_side_effect` columns. The dashboard runs the pipeline this way |
+| `--final-only` | off | Call the ADR agent once, after Step 3, and skip its Step 1 and Step 2 runs. Those two runs feed nothing forward, so the final result comes from the same inputs; this saves two LLM calls per note but leaves out the per-step `adr_candidates_side_effect` and `alternative_cause_side_effect` columns. The dashboard runs the pipeline this way |
 
 **Output:** `<input_name>_results.xlsx` — a single file containing all intermediate and final columns.
 
@@ -186,14 +186,14 @@ Upload CSV/XLSX files containing multiple clinical notes or paste a single note 
   <img src="docs/screenshots/interface_filters.png" width="800"/>
 </p>
 
-One filter per step of the framework: whether ADR candidates were extracted, whether the Confounder agent rejected a candidate, whether Validation restored a rejected candidate, and the final result. Combining them finds, for example, notes judged *No ADR* in which candidates were nevertheless extracted. Click a row to open the note.
+One filter per step of the framework: whether ADR candidates were extracted, whether the Alternative-Cause Check agent rejected a candidate, whether Validation restored a rejected candidate, and the final result. Combining them finds, for example, notes judged *No ADR* in which candidates were nevertheless extracted. Click a row to open the note.
 
 #### Note Browser — Original Note and Reasoning Process
 <p align="center">
   <img src="docs/screenshots/interface_reasoning.png" width="800"/>
 </p>
 
-The original note stays on the left while the tabs on the right show the intermediate outputs: ADR candidate extraction, confounder judgment, confounder validation, and final adjudication. Quoted evidence is marked in the note (red: in the final output; yellow: a candidate that is not in the final output), and quotes that cannot be found word for word are listed separately. Candidates removed along the way remain visible, so a reviewer can check them against the note.
+The original note stays on the left while the tabs on the right show the intermediate outputs: ADR candidate extraction, alternative-cause check, alternative-cause validation, and final adjudication. Quoted evidence is marked in the note (red: in the final output; yellow: a candidate that is not in the final output), and quotes that cannot be found word for word are listed separately. Candidates removed along the way remain visible, so a reviewer can check them against the note.
 
 #### Drug & ADR Analysis
 <p align="center">
@@ -237,15 +237,15 @@ The pipeline adds the following columns to the output file:
 | `ADR_candidates` | 1 | Drug–symptom candidate pairs (JSON) |
 | `adr_candidates_side_effect` | 1 | De-novo ADR detection result |
 | `adr_candidates_side_effect_binary` | 1 | Binary label (0/1) |
-| `confounders` | 2 | Confounder evaluation for each candidate (JSON) |
-| `confounder_side_effect` | 2 | ADR detection with confounder info |
-| `confounder_side_effect_binary` | 2 | Binary label (0/1) |
-| `confounder_validation` | 3 | Evidence-based validation of confounders (JSON) |
+| `alternative_causes` | 2 | Alternative-cause check for each candidate (JSON) |
+| `alternative_cause_side_effect` | 2 | ADR detection with alternative-cause info |
+| `alternative_cause_side_effect_binary` | 2 | Binary label (0/1) |
+| `alternative_cause_validation` | 3 | Evidence-based validation of the alternative-cause check (JSON) |
 | `validation_side_effect` | 3 | **Final ADR detection** (JSON) |
 | `validation_side_effect_binary` | 3 | **Final binary label** (0/1) |
 | `failed_steps` | — | Agent calls that were lost for that row (empty when all were answered) |
 
-With `--final-only` (and therefore in files produced through the dashboard), the four `adr_candidates_side_effect*` and `confounder_side_effect*` columns are not written.
+With `--final-only` (and therefore in files produced through the dashboard), the four `adr_candidates_side_effect*` and `alternative_cause_side_effect*` columns are not written.
 
 A row with a non-empty `failed_steps` is **missing data, not a negative finding**. An unparseable response and a genuine "no ADR" both come out as an empty result, so scoring the former as 0 would understate recall. When any row is affected, the pipeline prints a second evaluation report with those rows excluded.
 

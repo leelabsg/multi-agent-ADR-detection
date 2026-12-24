@@ -49,14 +49,14 @@ load_dotenv()
 # forbid the model from producing.
 JSON_MODE_AGENTS = {
     "narrative": {"medications": True, "adr_candidates": True,
-                  "confounders": True, "validation": True, "adr": True},
+                  "alternative_causes": True, "validation": True, "adr": True},
     "shorthand": {"medications": True, "adr_candidates": True,
-                  "confounders": True, "validation": False, "adr": True},
+                  "alternative_causes": True, "validation": False, "adr": True},
 }
 
 # Per-agent temperature. Extraction is deterministic; judgment may vary.
 TEMPERATURE_AGENTS = {"context": 0.5, "medications": 0.0,
-                      "adr_candidates": 0.0, "confounders": 0.0,
+                      "adr_candidates": 0.0, "alternative_causes": 0.0,
                       "validation": 0.5, "adr": 0.5}
 
 # One repair call on the model's own broken text, then this many full re-asks.
@@ -69,7 +69,7 @@ PARSE_RETRIES = 2
 FALLBACKS = {
     "medications": {"medications": []},
     "adr_candidates": {"adr_candidates": []},
-    "confounders": {"results": []},
+    "alternative_causes": {"results": []},
     "validation": {"validation_questions": []},
     "adr": {"results": []},
 }
@@ -181,7 +181,7 @@ For each ADR candidate, return:
 """,
 }
 
-_N["confounders"] = {
+_N["alternative_causes"] = {
     "instruction": """
 You are a Clinical Review Agent acting as a 'Skeptic' focusing on Differential Diagnosis.
 Your goal is to screen potential Drug-Adverse Drug Reaction (ADR) candidates and output the results in structured JSON format.
@@ -274,7 +274,7 @@ such as "side effect", "S/E", "부작용", "allergy", "allergies", "rash", "into
 
 ### Input Data
 1. **Original Note (RAW, Narrative):** {note}
-2. **Confounder Agent Output:** {confounders_str}
+2. **Confounder Agent Output:** {alternative_causes_str}
 
 ### Output Format (JSON Only)
 
@@ -531,7 +531,7 @@ For each ADR candidate, return:
 """,
 }
 
-_S["confounders"] = {
+_S["alternative_causes"] = {
     "instruction": """
 You are a Clinical Review Agent acting as a 'Skeptic' focusing on Differential Diagnosis.
 Your goal is to screen potential Drug-Adverse Drug Reaction (ADR) candidates and output the results in structured JSON format.
@@ -624,7 +624,7 @@ such as "side effect", "S/E", "부작용", "allergy", "rash", "intolerance", "AD
 ### Input Data
 1. **Original Note (RAW):** {note}
 2. **Context Note (Converted):** {context}
-3. **Confounder Agent Output:** {confounders_str}
+3. **Confounder Agent Output:** {alternative_causes_str}
 
 ### Output Format (JSON Only)
 
@@ -1399,10 +1399,10 @@ class ADRcandidates_Agent(BaseAgent):
 
 
 # ============================================================================
-# Confounders Check Agent
+# Alternative-Cause Check Agent
 # ============================================================================
-class ConfoundersCheck_Agent(BaseAgent):
-    """Screens ADR candidates for confounders or invalidities."""
+class AlternativeCauseCheck_Agent(BaseAgent):
+    """Screens ADR candidates for alternative causes or invalidities."""
 
     def prompt(self, adr_candidates, note, context=None):
         if isinstance(adr_candidates, str):
@@ -1410,26 +1410,26 @@ class ConfoundersCheck_Agent(BaseAgent):
         else:
             adr_candidates_str = _dumps(adr_candidates)
         instruction, task = self._render(
-            "confounders", note=note, context=context,
+            "alternative_causes", note=note, context=context,
             adr_candidates_str=adr_candidates_str,
         )
         return self._call_and_parse_json(
-            instruction, task, fallback=FALLBACKS["confounders"],
-            json_mode=self._json_mode_for("confounders"),
-            temperature=self._temperature_for("confounders"),
+            instruction, task, fallback=FALLBACKS["alternative_causes"],
+            json_mode=self._json_mode_for("alternative_causes"),
+            temperature=self._temperature_for("alternative_causes"),
         )
 
 
 # ============================================================================
-# Confounders Validation Agent
+# Alternative-Cause Validation Agent
 # ============================================================================
-class ConfoundersValidation_Agent(BaseAgent):
-    """Validates the confounder agent's judgments against the original note."""
+class AlternativeCauseValidation_Agent(BaseAgent):
+    """Validates the Alternative-Cause Check agent's judgments against the original note."""
 
-    def ver1_prompt(self, note, confounders, context=None):
+    def ver1_prompt(self, note, alternative_causes, context=None):
         instruction, task = self._render(
             "validation", note=note, context=context,
-            confounders_str=confounders,
+            alternative_causes_str=alternative_causes,
         )
         return self._call_and_parse_json(
             instruction, task, fallback=FALLBACKS["validation"],
@@ -1444,10 +1444,10 @@ class ConfoundersValidation_Agent(BaseAgent):
 class ADR_Agent(BaseAgent):
     """Synthesizes candidates, validation reasoning, and the note."""
 
-    def prompt(self, adr_candidates, confounders, note, context=None):
-        has_validation = bool(confounders) and str(confounders).strip() != ""
+    def prompt(self, adr_candidates, alternative_causes, note, context=None):
+        has_validation = bool(alternative_causes) and str(alternative_causes).strip() != ""
         mode_key = "mode_validation" if has_validation else "mode_independent"
-        validation_data = confounders if has_validation else "N/A"
+        validation_data = alternative_causes if has_validation else "N/A"
 
         instruction, task = self._render(
             "adr", mode_key=mode_key,

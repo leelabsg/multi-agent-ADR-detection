@@ -5,8 +5,8 @@ Three passes over each note, each ending with the same final ADR agent, so the
 three output columns can be compared directly:
 
     Step 1  medications → ADR candidates → ADR agent    (de novo)
-    Step 2  + confounder screening       → ADR agent
-    Step 3  + validation of that screening → ADR agent  (the reported result)
+    Step 2  + alternative-cause check      → ADR agent
+    Step 3  + validation of that check     → ADR agent  (the reported result)
 
 Usage:
     # Shorthand style
@@ -53,7 +53,7 @@ pd.options.mode.chained_assignment = None
 from agents import (
     BaseAgent, PARSE_RETRIES, REPAIR, TEMPERATURE_AGENTS,
     Context_Agent, Medications_Agent, ADRcandidates_Agent,
-    ConfoundersCheck_Agent, ConfoundersValidation_Agent, ADR_Agent,
+    AlternativeCauseCheck_Agent, AlternativeCauseValidation_Agent, ADR_Agent,
 )
 from utils import classify_certainty
 
@@ -145,11 +145,11 @@ def evaluate_excluding_failures(df, pred_col, label_col="label"):
 # ============================================================================
 # ADR Detection Helper
 # ============================================================================
-def run_adr_detection(df, input_confounder_col, output_col, agent,
+def run_adr_detection(df, input_info_col, output_col, agent,
                       note_col, style, failed_rows):
     """Iterate over the DataFrame, call the ADR agent, and store results.
 
-    Before any confounder step *input_confounder_col* is None and the agent is
+    Before any alternative-cause step *input_info_col* is None and the agent is
     handed "" — an empty string, which selects its Independent Extraction
     branch. Afterwards it receives that column serialized to a string.
 
@@ -157,7 +157,7 @@ def run_adr_detection(df, input_confounder_col, output_col, agent,
     empty: see the note at the call below.
     """
     print(f"\n>>> Detecting Side Effects... "
-          f"(Using info: {input_confounder_col or 'None'})")
+          f"(Using info: {input_info_col or 'None'})")
 
     results = []
 
@@ -167,8 +167,8 @@ def run_adr_detection(df, input_confounder_col, output_col, agent,
             candidates = df["ADR_candidates"][i]
 
             validation_info = ""
-            if input_confounder_col:
-                val_data = df[input_confounder_col][i]
+            if input_info_col:
+                val_data = df[input_info_col][i]
                 if not is_missing(val_data):
                     if isinstance(val_data, (list, dict)):
                         validation_info = json.dumps(val_data, ensure_ascii=False)
@@ -215,12 +215,12 @@ def process_pipeline(filename, style, note_col, model, limit=None,
     agent_kwargs = dict(model=model, note_style=style)
     drug_agent = Medications_Agent(**agent_kwargs)
     candidate_agent = ADRcandidates_Agent(**agent_kwargs)
-    confounder_agent = ConfoundersCheck_Agent(**agent_kwargs)
-    validation_agent = ConfoundersValidation_Agent(**agent_kwargs)
+    altcause_agent = AlternativeCauseCheck_Agent(**agent_kwargs)
+    validation_agent = AlternativeCauseValidation_Agent(**agent_kwargs)
     adr_agent = ADR_Agent(**agent_kwargs)
     context_agent = Context_Agent(**agent_kwargs) if style == "shorthand" else None
 
-    init_cols = ["medications", "ADR_candidates", "confounders"]
+    init_cols = ["medications", "ADR_candidates", "alternative_causes"]
     if style == "shorthand":
         init_cols.insert(0, "context_note")
     for col in init_cols:
@@ -283,30 +283,30 @@ def process_pipeline(filename, style, note_col, model, limit=None,
     print("Step 1 complete.")
 
     # ==================================================================
-    # STEP 2: Confounder Check & Detection
+    # STEP 2: Alternative-Cause Check & Detection
     # ==================================================================
     print("\n" + "=" * 70)
-    print("[STEP 2] Confounder Check & Detection")
+    print("[STEP 2] Alternative-Cause Check & Detection")
     print("=" * 70)
 
     for i in tqdm(range(len(df)), desc="Step 2 Extraction"):
         try:
             context = df["context_note"][i] if style == "shorthand" else None
-            conf = confounder_agent.prompt(
+            conf = altcause_agent.prompt(
                 df["ADR_candidates"][i], df[note_col][i], context=context)
-            df.at[i, "confounders"] = conf
-            if confounder_agent.last_failed:
-                failed_rows[i].add("confounders")
+            df.at[i, "alternative_causes"] = conf
+            if altcause_agent.last_failed:
+                failed_rows[i].add("alternative_causes")
         except Exception as e:
             print(f"[Step 2][{i}] Error: {e}")
-            failed_rows[i].add("confounders")
-            df.at[i, "confounders"] = {"results": []}
+            failed_rows[i].add("alternative_causes")
+            df.at[i, "alternative_causes"] = {"results": []}
 
     if not final_only:
-        df = run_adr_detection(df, "confounders", "confounder_side_effect",
+        df = run_adr_detection(df, "alternative_causes", "alternative_cause_side_effect",
                                adr_agent, note_col, style, failed_rows)
-        df["confounder_side_effect_binary"] = (
-            df["confounder_side_effect"].apply(classify_certainty))
+        df["alternative_cause_side_effect_binary"] = (
+            df["alternative_cause_side_effect"].apply(classify_certainty))
     print("Step 2 complete.")
 
     # ==================================================================
@@ -316,23 +316,23 @@ def process_pipeline(filename, style, note_col, model, limit=None,
     print("[STEP 3] Validation Check & Final Detection")
     print("=" * 70)
 
-    df["confounder_validation"] = None
-    df["confounder_validation"] = df["confounder_validation"].astype(object)
+    df["alternative_cause_validation"] = None
+    df["alternative_cause_validation"] = df["alternative_cause_validation"].astype(object)
 
     for i in tqdm(range(len(df)), desc="Step 3 Extraction"):
         try:
             context = df["context_note"][i] if style == "shorthand" else None
             val = validation_agent.ver1_prompt(
-                df[note_col][i], df["confounders"][i], context=context)
-            df.at[i, "confounder_validation"] = val
+                df[note_col][i], df["alternative_causes"][i], context=context)
+            df.at[i, "alternative_cause_validation"] = val
             if validation_agent.last_failed:
-                failed_rows[i].add("confounder_validation")
+                failed_rows[i].add("alternative_cause_validation")
         except Exception as e:
             print(f"[Step 3][{i}] Error: {e}")
-            failed_rows[i].add("confounder_validation")
-            df.at[i, "confounder_validation"] = {"validation_questions": []}
+            failed_rows[i].add("alternative_cause_validation")
+            df.at[i, "alternative_cause_validation"] = {"validation_questions": []}
 
-    df = run_adr_detection(df, "confounder_validation", "validation_side_effect",
+    df = run_adr_detection(df, "alternative_cause_validation", "validation_side_effect",
                            adr_agent, note_col, style, failed_rows)
     df["validation_side_effect_binary"] = (
         df["validation_side_effect"].apply(classify_certainty))
@@ -363,7 +363,7 @@ def process_pipeline(filename, style, note_col, model, limit=None,
     BaseAgent.report_stats()
 
     eval_cols = (("validation_side_effect",) if final_only else
-                 ("adr_candidates_side_effect", "confounder_side_effect",
+                 ("adr_candidates_side_effect", "alternative_cause_side_effect",
                   "validation_side_effect"))
     for col in eval_cols:
         evaluate_performance(df, col, label_col="label")
