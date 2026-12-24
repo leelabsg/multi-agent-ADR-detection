@@ -138,7 +138,7 @@ The demo file already holds illustrative outputs; the pipeline replaces them wit
 | `--note-col` | auto | Column containing note text (`note_preprocessed` for shorthand, `text` for narrative) |
 | `--model` | `google/gemini-3-flash-preview` | OpenRouter model name |
 | `--limit` | all rows | Process only the first N rows (smoke test) |
-| `--final-only` | off | Call the ADR agent once, after Step 3, and skip its Step 1 and Step 2 runs. Those two runs feed nothing forward, so the final result comes from the same inputs; this saves two LLM calls per note but leaves out the per-step `adr_candidates_side_effect` and `alternative_cause_side_effect` columns. The dashboard runs the pipeline this way |
+| `--per-step` | off | Also run the ADR agent after Step 1 and Step 2 and write their columns, to report per-step performance. These two runs feed nothing forward, so the final result is the same; they cost two more LLM calls per note |
 
 **Output:** `<input_name>_results.xlsx` — a single file containing all intermediate and final columns.
 
@@ -224,7 +224,7 @@ Your input Excel file needs at minimum **one column containing clinical note tex
 |--------|----------|-------------|
 | Note text column | Yes | Raw clinical note text (name is configurable) |
 | ID column | No | Note identifier (auto-generated if absent) |
-| `label` | No | Ground truth (1 = ADR present, 0 = absent, 2 = possible, folded into 0). Present: the pipeline prints an evaluation report for each of the three steps. Absent: evaluation is skipped and results are saved just the same. |
+| `label` | No | Ground truth (1 = ADR present, 0 = absent, 2 = possible, folded into 0). Present: the pipeline prints an evaluation report for the final result (and for Step 1 and Step 2 with `--per-step`). Absent: evaluation is skipped and results are saved just the same. |
 
 ## Output Columns
 
@@ -235,17 +235,20 @@ The pipeline adds the following columns to the output file:
 | `context_note` | 1 | Narrative reconstruction (shorthand style only) |
 | `medications` | 1 | Extracted medications (JSON) |
 | `ADR_candidates` | 1 | Drug–symptom candidate pairs (JSON) |
-| `adr_candidates_side_effect` | 1 | De-novo ADR detection result |
-| `adr_candidates_side_effect_binary` | 1 | Binary label (0/1) |
 | `alternative_causes` | 2 | Alternative-cause check for each candidate (JSON) |
-| `alternative_cause_side_effect` | 2 | ADR detection with alternative-cause info |
-| `alternative_cause_side_effect_binary` | 2 | Binary label (0/1) |
 | `alternative_cause_validation` | 3 | Evidence-based validation of the alternative-cause check (JSON) |
 | `validation_side_effect` | 3 | **Final ADR detection** (JSON) |
 | `validation_side_effect_binary` | 3 | **Final binary label** (0/1) |
 | `failed_steps` | — | Agent calls that were lost for that row (empty when all were answered) |
 
-With `--final-only` (and therefore in files produced through the dashboard), the four `adr_candidates_side_effect*` and `alternative_cause_side_effect*` columns are not written.
+With `--per-step`, the ADR agent also runs after Step 1 and Step 2 and four more columns are written, for comparing performance step by step:
+
+| Column | Step | Description |
+|--------|------|-------------|
+| `adr_candidates_side_effect` | 1 | ADR detection from the candidates alone |
+| `adr_candidates_side_effect_binary` | 1 | Binary label (0/1) |
+| `alternative_cause_side_effect` | 2 | ADR detection with the alternative-cause check |
+| `alternative_cause_side_effect_binary` | 2 | Binary label (0/1) |
 
 A row with a non-empty `failed_steps` is **missing data, not a negative finding**. An unparseable response and a genuine "no ADR" both come out as an empty result, so scoring the former as 0 would understate recall. When any row is affected, the pipeline prints a second evaluation report with those rows excluded.
 

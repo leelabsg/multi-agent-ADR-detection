@@ -29,3 +29,7 @@ MIMIC_multiagents_prompts_SM.py
 multiagents_prompts.py
 FPFN.py
 evaluate.py
+
+# Pipeline results written next to the input file
+*_results.xlsx
+*_results.csv

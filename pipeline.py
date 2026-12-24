@@ -1,12 +1,15 @@
 """
 ADR Detection Pipeline — unified runner for shorthand and narrative clinical notes.
 
-Three passes over each note, each ending with the same final ADR agent, so the
-three output columns can be compared directly:
+Three steps over each note; the ADR agent then makes the final determination:
 
-    Step 1  medications → ADR candidates → ADR agent    (de novo)
-    Step 2  + alternative-cause check      → ADR agent
-    Step 3  + validation of that check     → ADR agent  (the reported result)
+    Step 1  medications → ADR candidates
+    Step 2  alternative-cause check of each candidate
+    Step 3  validation of that check → ADR agent  (the reported result)
+
+With --per-step the ADR agent also runs after Step 1 and Step 2, so the three
+*_side_effect columns can be compared directly. Those two extra runs feed
+nothing forward: the final result is the same with or without them.
 
 Usage:
     # Shorthand style
@@ -20,15 +23,14 @@ Options:
     --note-col    Column name containing the clinical note text
     --model       OpenRouter model name  (default: google/gemini-3-flash-preview)
     --limit       Process only the first N rows (smoke test)
-    --final-only  Call the ADR agent once, after Step 3, and skip its two
-                  intermediate runs. The final result is produced from the same
-                  inputs either way: the intermediate runs feed nothing forward
-                  and exist to report per-step performance. Used by the
-                  dashboard; saves two LLM calls per note.
+    --per-step    Also run the ADR agent after Step 1 and Step 2 and write
+                  their columns, to report per-step performance (two more LLM
+                  calls per note). Off by default.
 
 Output:
-    <input>_results.xlsx — each agent's output, the three *_side_effect columns
-    with their _binary scores, and `failed_steps`: the agent calls lost for that
+    <input>_results.xlsx — each agent's output, the final `validation_side_effect`
+    column with its _binary score (plus the Step 1 and Step 2 ones with
+    --per-step), and `failed_steps`: the agent calls lost for that
     row. A row with a non-empty `failed_steps` is missing data, not a negative
     finding, which is why the evaluation also prints a report excluding them.
     An evaluation report needs a `label` column; without one it is skipped and
@@ -202,7 +204,7 @@ def run_adr_detection(df, input_info_col, output_col, agent,
 # Main Pipeline
 # ============================================================================
 def process_pipeline(filename, style, note_col, model, limit=None,
-                     final_only=False):
+                     per_step=False):
     base_name, ext = os.path.splitext(filename)
     df = pd.read_excel(filename)
     if limit:
@@ -236,9 +238,9 @@ def process_pipeline(filename, style, note_col, model, limit=None,
           f"{f' + {PARSE_RETRIES} full retries' if PARSE_RETRIES else ''}")
     print("  provider    = auto (zdr + data_collection=deny, allow_fallbacks)")
     print("  >> skip_empty = False   json_mode = True")
-    if final_only:
-        print("  >> final_only = True    (ADR agent runs once, after Step 3; "
-              "no per-step columns)")
+    if per_step:
+        print("  >> per_step = True      (ADR agent also runs after Step 1 and "
+              "Step 2)")
 
     # ==================================================================
     # STEP 1: Initial Extraction & De-Novo Detection
@@ -274,8 +276,8 @@ def process_pipeline(filename, style, note_col, model, limit=None,
             df.at[i, "ADR_candidates"] = {"adr_candidates": []}
 
     # The ADR agent's Step 1 and Step 2 runs are reporting-only: no later step
-    # reads their output. --final-only skips them.
-    if not final_only:
+    # reads their output. They run only with --per-step.
+    if per_step:
         df = run_adr_detection(df, None, "adr_candidates_side_effect",
                                adr_agent, note_col, style, failed_rows)
         df["adr_candidates_side_effect_binary"] = (
@@ -302,7 +304,7 @@ def process_pipeline(filename, style, note_col, model, limit=None,
             failed_rows[i].add("alternative_causes")
             df.at[i, "alternative_causes"] = {"results": []}
 
-    if not final_only:
+    if per_step:
         df = run_adr_detection(df, "alternative_causes", "alternative_cause_side_effect",
                                adr_agent, note_col, style, failed_rows)
         df["alternative_cause_side_effect_binary"] = (
@@ -362,9 +364,9 @@ def process_pipeline(filename, style, note_col, model, limit=None,
 
     BaseAgent.report_stats()
 
-    eval_cols = (("validation_side_effect",) if final_only else
-                 ("adr_candidates_side_effect", "alternative_cause_side_effect",
-                  "validation_side_effect"))
+    eval_cols = (("adr_candidates_side_effect", "alternative_cause_side_effect",
+                  "validation_side_effect") if per_step else
+                 ("validation_side_effect",))
     for col in eval_cols:
         evaluate_performance(df, col, label_col="label")
         evaluate_excluding_failures(df, col, label_col="label")
@@ -391,11 +393,11 @@ def main():
                         help="OpenRouter model id")
     parser.add_argument("--limit", type=int, default=None,
                         help="Process only the first N rows (smoke test)")
-    parser.add_argument("--final-only", action="store_true",
-                        help="Call the ADR agent only after Step 3 and skip "
-                             "its Step 1 and Step 2 runs, which feed nothing "
-                             "forward. Same final result, two fewer LLM calls "
-                             "per note, no per-step columns")
+    parser.add_argument("--per-step", action="store_true",
+                        help="Also run the ADR agent after Step 1 and Step 2 "
+                             "and write their columns, to report per-step "
+                             "performance. Same final result, two more LLM "
+                             "calls per note")
     args = parser.parse_args()
 
     if not os.path.exists(args.filename):
@@ -413,7 +415,7 @@ def main():
         "note_preprocessed" if args.style == "shorthand" else "text")
 
     process_pipeline(args.filename, args.style, note_col, args.model,
-                     limit=args.limit, final_only=args.final_only)
+                     limit=args.limit, per_step=args.per_step)
 
 
 if __name__ == "__main__":

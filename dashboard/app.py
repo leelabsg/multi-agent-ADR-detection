@@ -547,11 +547,7 @@ def _run_pipeline(tmp_rel, log_path, search_dir, proc_env, style="shorthand"):
                 _pipe_proc = subprocess.Popen(
                     [sys.executable, "-u", _pipeline_script, _input_from_root,
                      "--style", style,
-                     "--note-col", "note_preprocessed",
-                     # Deployment: the ADR agent runs once, on the validated
-                     # evidence. Its Step 1 / Step 2 runs only report per-step
-                     # performance and no page here reads them.
-                     "--final-only"],
+                     "--note-col", "note_preprocessed"],
                     cwd=_project_root,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
